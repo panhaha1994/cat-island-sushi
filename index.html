@@ -41,7 +41,8 @@ header button{pointer-events:auto}
 .wallet .hud img{height:79%;max-width:2.5vw;margin-left:-.36em}
 .wallet .money{min-width:7.2vw}.wallet .stars{min-width:5.65vw}
 .wallet .round{padding:0;aspect-ratio:1;width:auto}
-.round svg{width:52%;height:52%;fill:var(--ink)}
+/* WebKit counts intrinsic SVG width in the wallet's flex basis on some phones. */
+.round svg{position:absolute;top:50%;left:50%;transform:translate(-50%,-50%);width:52%;height:52%;fill:var(--ink)}
 .round#audio svg{fill:none;width:57%;height:57%;margin-left:-.1em}
 #guests{position:absolute;left:11%;width:78%;top:12.7%;bottom:46.2%;display:flex;align-items:stretch;justify-content:space-around}
 .seat{position:relative;width:33%;height:100%}
