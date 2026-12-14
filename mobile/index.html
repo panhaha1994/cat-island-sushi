@@ -1149,7 +1149,9 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
   let status = 'empty';
   let validator;
   let migrate = state => state;
-  let lastSequence = 0;
+  // Only an explicit load or our own successful commit advances this tab's
+  // baseline. Reading another tab's sequence must never authorize a write.
+  let baseline = null, sequence = 0, target = 0, savedState = null;
 
   // FNV-1a over UTF-16 code units detects corruption, including a damaged sequence.
   function checksum(seq, state) {
@@ -1168,31 +1170,53 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     }
   }
 
-  function read(key) {
+  function decode(raw, index) {
+    if (raw === null) return { index, empty: true };
     try {
-      const raw = window.localStorage.getItem(key);
-      if (raw === null) return { key, empty: true };
       const { seq, state, hash } = JSON.parse(raw);
       if (Number.isSafeInteger(seq) && seq > 0 && hash === checksum(seq, state)) {
-        lastSequence = Math.max(lastSequence, seq);
         const current = migrate(state);
-        if (valid(current, validator)) return { key, seq, state: current };
+        if (valid(current, validator)) return { index, seq, state: current };
       }
     } catch {
       // Another slot can still be readable after an interrupted or corrupt save.
     }
-    return { key, damaged: true };
+    return { index, damaged: true };
   }
 
-  function snapshots() {
-    return keys.map(read).sort((a, b) => (b.seq || 0) - (a.seq || 0));
+  function check() {
+    if (status === 'stale' || !baseline) return false;
+    try {
+      if (keys.every((key,i) => window.localStorage.getItem(key) === baseline[i])) return true;
+      // Includes deletion/reset, a different save with the same sequence, and
+      // an import which deliberately moved the current game to an earlier day.
+      status = 'stale';
+    } catch {
+      status = 'error';
+    }
+    return false;
   }
 
   function load(validate, upgrade = state => state) {
     validator = validate;
     migrate = upgrade;
-    const [latest, other] = snapshots();
+    baseline = null;
+    savedState = null;
+    sequence = 0;
+    target = 0;
+    try {
+      baseline = keys.map(key => window.localStorage.getItem(key));
+    } catch {
+      status = 'error';
+      return null;
+    }
+    const [latest, other] = baseline.map(decode).sort((a,b)=>(b.seq||0)-(a.seq||0));
+    target = other.index;
     if (latest.state) {
+      sequence = latest.seq;
+      // Allow the first new save to repair a corrupt backup. Otherwise an
+      // unmodified page leaving the foreground must not rotate a healthy slot.
+      if (!other.damaged) savedState = JSON.stringify(latest.state);
       status = other.damaged ? 'recovered' : 'ok';
       return latest.state;
     }
@@ -1201,18 +1225,30 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
   }
 
   function save(state) {
-    status = 'error';
+    if (status === 'stale') return false;
     try {
-      if (!valid(state, validator)) return false;
-      const [, target] = snapshots();
-      const seq = lastSequence + 1;
-      if (!Number.isSafeInteger(seq)) return false;
+      const seq = sequence + 1;
+      if (!valid(state, validator) || !Number.isSafeInteger(seq)) {
+        status = 'error';
+        return false;
+      }
+      const json = JSON.stringify(state);
+      if (json === savedState) {
+        if (!check()) return false;
+        status = 'ok';
+        return true;
+      }
       const raw = JSON.stringify({ seq, state, hash: checksum(seq, state) });
-      window.localStorage.setItem(target.key, raw);
-      lastSequence = seq;
+      if (!check()) return false;
+      window.localStorage.setItem(keys[target],raw);
+      baseline[target] = raw;
+      target = 1 - target;
+      sequence = seq;
+      savedState = json;
       status = 'ok';
       return true;
     } catch {
+      status = 'error';
       return false;
     }
   }
@@ -1255,7 +1291,11 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     return state;
   }
 
-  window.Saves = { load, save, exportFile, importFile, get status() { return status; } };
+  window.Saves = {
+    load, save, check, exportFile, importFile,
+    isSlotKey: key => keys.includes(key),
+    get status() { return status; }
+  };
 })();
 </script>
 <script>/* Original music and kitchen sounds. No requests or media files are needed. */
@@ -1608,12 +1648,52 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     $('fx').append(el);
     setTimeout(()=>el.remove(),1350);
   }
-  function save() {
-    if(recovery)return;
-    $('warning').hidden=Saves.save(g);
+  let queued=false,dirty=false;
+  function outdated(){
+    if(Saves.status!=='stale')return false;
+    pending=null;
+    $('warning').hidden=true;
+    if(!document.hidden&&panel!=='stale')show('stale');
+    return true;
+  }
+  function checkLatest(){
+    Saves.check();
+    return !outdated();
+  }
+  function commit(){
+    if(recovery||outdated())return;
+    const ok=Saves.save(g);
+    if(ok){dirty=false;auto=0;}
+    if(!outdated())$('warning').hidden=ok;
+  }
+  function flushQueued(){
+    queued=false;
+    if(dirty)commit();
+  }
+  function save(){
+    if(recovery||outdated())return;
     auto=0;
+    dirty=true;
+    // Serialize interactive saves across tabs when Web Locks are available.
+    // Recheck the persisted slots inside the lock, never just when queued.
+    if(queued)return;
+    try{
+      const locks=navigator.locks;
+      if(locks?.request){
+        queued=true;
+        locks.request('nekojima.sushi.v1.write',flushQueued).catch(flushQueued);
+        return;
+      }
+    }catch{ /* Some sandboxed documents deny even reading navigator.locks. */ }
+    flushQueued();
+  }
+  function leave(){
+    // Teardown cannot wait for a promise. Only flush actual pending changes.
+    // A waiting or already paused tab has nothing to write just because it hid.
+    if(checkLatest()&&(dirty||auto>0))commit();
   }
   function replace(state){
+    if(!checkLatest())return;
     g=state;recovery=false;pending=null;returnTo='';save();render();hide();
     if(g.mode==='report')show('report');
     else if(g.mode==='open')show('pause');
@@ -1802,6 +1882,7 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     last=performance.now();
   }
   function show(name,keep=false){
+    if(Saves.status==='stale')name='stale';
     const dialog=$('panel');
     if(!keep){
       if(name==='report'||name==='pause'||!panel)returnTo='';
@@ -1809,7 +1890,7 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     }
     const oldTop=keep?dialog.querySelector('.scroll')?.scrollTop:0;
     panel=name;
-    Sound.pause(name==='pause'||name==='reset'||name==='confirm');
+    Sound.pause(name==='pause'||name==='reset'||name==='confirm'||name==='stale');
     dialog.dataset.page=name;
     dialog.innerHTML=views[name](keep);
     if(!dialog.open)dialog.showModal();
@@ -1818,6 +1899,7 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     $('message').classList.remove('show');
   }
   function back(){
+    if(outdated())return;
     if(recovery&&panel==='recovery')return;
     const dest=returnTo;returnTo='';
     if(dest&&dest!==panel)show(dest,true);
@@ -1895,13 +1977,14 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     },back});
   function dispatch(action,id){
     if(!action)return;
+    if(action!=='exportFile'&&action!=='reloadLatest'&&!checkLatest())return;
     if(views[action]){sound('tap');show(action);}
     else if(actions[action])actions[action](id);
   }
   function loop(now){
     const dt=Math.max(0,Math.min((now-last)/1000,.35));
     last=now;
-    if(!document.hidden&&!panel&&g.mode==='open'){
+    if(!document.hidden&&!panel&&g.mode==='open'&&!outdated()){
       const events=G.tick(g,dt);
       if(events){
         for(const e of events){
@@ -1920,7 +2003,7 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
   function keys(e){
     if(e.repeat||e.ctrlKey||e.metaKey||e.altKey)return;
     Sound.unlock();
-    if(panel)return;
+    if(panel||!checkLatest())return;
     if(e.key==='Tab'){tabbing=true;return;}
     if(e.code!=='Space')tabbing=false;
     if(e.key==='Escape'||e.key==='p'||e.key==='P'){e.preventDefault();show('pause');return;}
@@ -1944,18 +2027,23 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     document.addEventListener('keydown',keys);
     $('panel').addEventListener('cancel',e=>{e.preventDefault();back();});
     $('panel').addEventListener('click',e=>{
-      if(e.target!==$('panel')||panel==='report'||panel==='recovery')return;
+      if(e.target!==$('panel')||panel==='report'||panel==='recovery'||panel==='stale')return;
       const b=e.target.getBoundingClientRect();
       if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)back();
     });
     document.addEventListener('visibilitychange',()=>{
       if(document.hidden){
-        save();
-        if(!panel&&g.mode==='open')show('pause');
-      }
+        leave();
+        if(!panel&&g.mode==='open'&&!outdated())show('pause');
+      }else checkLatest();
       last=performance.now();
     });
-    window.addEventListener('pagehide',save);
+    window.addEventListener('storage',e=>{
+      if(e.key===null||Saves.isSlotKey(e.key))checkLatest();
+    });
+    window.addEventListener('pageshow',checkLatest);
+    window.addEventListener('focus',checkLatest);
+    window.addEventListener('pagehide',leave);
     $('undo').innerHTML=svg('undo');
     $('air').innerHTML=Array.from({length:11},(_,i)=>'<i style="--x:'+(i*9+2)+'%;--d:-'+(i*3.17)+'s;--t:'+(9+i%6)+'s"></i>').join('');
     render();
@@ -2216,6 +2304,11 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
       heading('点击顶部时间调整营业方案，点击目标纸查看成长进度。所有面板都会暂停营业计时。'))+
     section('快捷键',line('选择左、中、右顾客','Q / W / E')+line('按行选择食材','1 – 9 / 0')+line('制作饮品','D')+line('接单、制作、定型、上菜','空格')+line('撤回食材','退格')+line('暂停 / 返回','Esc')),
     btn('back','知道了','','cta'));
+  views.stale=()=>layout('存档已在其他页面更新','tasks',
+    heading('本页已暂停，不会覆盖最新存档。可以直接关闭，或载入最新进度继续经营。')+
+    section('本页进度',line('营业日',daylabel(UI.g.day))+line('金币余额',money(UI.g.cash),'balance')+
+      heading('如需保留本页的旧进度，请先导出备份。')),
+    btn('exportFile','导出本页备份')+btn('reloadLatest','载入最新存档','','cta'),{fixed:true});
   views.confirm=()=>layout('导入存档','tasks',heading('将恢复到第 '+UI.pending.day+' 天，余额 '+fmt(UI.pending.cash)+' 金币。当前进度会被替换。')+files(),
     btn('back','取消')+btn('confirmLoad','确认导入','','cta'));
   views.reset=()=>layout('重新开店','chef',heading('会从第 1 天重新开始，并替换当前进度。建议先导出存档。')+btn('exportFile','导出存档'),
@@ -2263,6 +2356,7 @@ dialog{inset:var(--st) var(--sr) var(--sb) var(--sl);max-width:calc(100vw - var(
     scene(id){if(C.scenes[id][2]<=UI.g.total.stars){UI.g.scene=+id;update();sound('tap');}},
     exportFile(){if(!Saves.exportFile(UI.g))notify('导出失败，请重试');},
     importFile(){$('saveFile').value='';$('saveFile').click();},
+    reloadLatest(){window.location.reload();},
     confirmLoad(){replace(UI.pending);},
     fresh(){replace(G.create());}
   });
